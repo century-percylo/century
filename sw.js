@@ -1,6 +1,6 @@
 /* Service worker de Test Físico Militar.
    Sube el número de CACHE cada vez que cambies index.html para que el celular tome la versión nueva. */
-const CACHE = "tfm-v1";
+const CACHE = "tfm-v2";
 const SHELL = ["./", "./index.html", "./manifest.webmanifest", "./icon-192.png", "./icon-512.png", "./icon-maskable-512.png"];
 
 self.addEventListener("install", (e) => {
