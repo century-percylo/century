@@ -1240,10 +1240,49 @@ function tiempoSemana(c, meta, w) {
   return Math.max(goal, Math.round(act.v * Math.pow(0.99, antes + despues)));
 }
 
-/* ---------- Google Calendar del visor (conector MCP) ---------- */
+/* ---------- Google Calendar de cada usuario ----------
+   Dentro de claude.ai: el conector de Google Calendar de quien abre la app (capacidad mcp).
+   App instalada: inicia sesión con Google y crea los eventos en el calendario de esa persona.
+   Necesita un ID de cliente OAuth de Google Cloud (no es secreto; ver README). Vacío = se ofrece el archivo .ics. */
+const GOOGLE_CLIENT_ID = "";
 const GCAL = "Google Calendar";
 let mcpNs = null, mcpEstado = "cargando"; // cargando | listo | no
 let calUI = { corriendo: false, hechas: 0, total: 0, msg: "", cls: "" };
+let gTok = null, gTokExp = 0, gClient = null, gPend = null;
+function calModo() { if (mcpEstado === "listo") return "mcp"; if (mcpEstado === "cargando") return "cargando"; return GOOGLE_CLIENT_ID && !window.claude ? "google" : "no"; }
+function cargarGIS() {
+  if (window.google && google.accounts && google.accounts.oauth2) return Promise.resolve();
+  if (cargarGIS.p) return cargarGIS.p;
+  cargarGIS.p = new Promise((ok, mal) => { const s = document.createElement("script"); s.src = "https://accounts.google.com/gsi/client"; s.async = true; s.onload = ok; s.onerror = () => { cargarGIS.p = null; mal({ code: navigator.onLine === false ? "offline" : "gis" }); }; document.head.appendChild(s); });
+  return cargarGIS.p;
+}
+function gInit() {
+  if (gClient || !(window.google && google.accounts && google.accounts.oauth2)) return gClient;
+  gClient = google.accounts.oauth2.initTokenClient({
+    client_id: GOOGLE_CLIENT_ID, scope: "https://www.googleapis.com/auth/calendar.events",
+    callback: (r) => { const p = gPend; gPend = null; if (!p) return; if (r && r.access_token) { gTok = r.access_token; gTokExp = Date.now() + (+r.expires_in || 3600) * 1000; p.ok(gTok); } else p.mal({ code: "consent_required" }); },
+    error_callback: (e) => { const p = gPend; gPend = null; if (p) p.mal({ code: e && e.type === "popup_closed" ? "cancelled" : e && e.type === "popup_failed_to_open" ? "popup" : "consent_required" }); },
+  });
+  return gClient;
+}
+/* Pide el permiso de Google. Debe llamarse directo desde el toque del botón para que el navegador no bloquee la ventana. */
+function gToken() {
+  if (gTok && Date.now() < gTokExp - 60000) return Promise.resolve(gTok);
+  const pedir = () => new Promise((ok, mal) => { gPend = { ok, mal }; gInit().requestAccessToken({ prompt: gTok ? "" : undefined }); });
+  if (gInit()) return pedir();
+  return cargarGIS().then(() => pedir());
+}
+async function gCal(method, path, body) {
+  const t = await gToken();
+  let r;
+  try { r = await fetch("https://www.googleapis.com/calendar/v3/calendars/primary/events" + path, { method, headers: { authorization: "Bearer " + t, ...(body ? { "content-type": "application/json" } : {}) }, body: body ? JSON.stringify(body) : undefined }); }
+  catch (e) { throw { code: navigator.onLine === false ? "offline" : "server_unavailable" }; }
+  if (r.status === 401) { gTok = null; throw { code: "needs_reauth" }; }
+  if (method === "DELETE") { if (!r.ok && r.status !== 404 && r.status !== 410) throw { code: "tool_error", message: "HTTP " + r.status }; return null; }
+  const j = await r.json().catch(() => null);
+  if (!r.ok) { const m = (j && j.error && j.error.message) || "HTTP " + r.status; throw { code: r.status === 429 || /rate limit/i.test(m) ? "rate_limited" : "tool_error", message: m }; }
+  return j;
+}
 function calEstado() { if (!state.cal || typeof state.cal !== "object") state.cal = { ev: {} }; if (!state.cal.ev) state.cal.ev = {}; return state.cal; }
 function firmaSes(s) { return `${s.titulo}|${s.mins}|${horaIni()}`; }
 /* Sesiones entrenables desde hoy hasta el examen */
@@ -1272,8 +1311,16 @@ const CAL_ERR = {
   bad_request: "No pude armar el evento. Avísame y lo reviso.",
   cancelled: "Se canceló el envío.",
 };
+const GCAL_ERR = {
+  needs_reauth: "Tu permiso de Google venció. Vuelve a tocar el botón: sigue desde donde quedó.",
+  consent_required: "No se dio permiso para usar tu Google Calendar. Vuelve a tocar el botón y acepta.",
+  popup: "El navegador bloqueó la ventana de Google. Permite ventanas emergentes para esta app y vuelve a tocar el botón.",
+  offline: "Necesitas internet para enviar el plan a tu calendario.",
+  gis: "No se pudo abrir el inicio de sesión de Google. Revisa tu internet y vuelve a intentar.",
+};
 function calErrTxt(e) {
   const c = e && e.code;
+  if (calModo() === "google" && GCAL_ERR[c]) return GCAL_ERR[c];
   if (CAL_ERR[c]) return CAL_ERR[c];
   if (c === "tool_error") return "Google Calendar rechazó el evento: " + String((e && e.message) || "").slice(0, 160);
   if (c === "server_unavailable" || c === "rate_limited") return "Google Calendar no respondió. Espera un momento y vuelve a tocar el botón: sigue desde donde quedó.";
@@ -1289,6 +1336,10 @@ function finHora(mins) {
   return String(Math.floor(t / 60)).padStart(2, "0") + ":" + String(t % 60).padStart(2, "0");
 }
 async function calCrear(s) {
+  if (calModo() === "google") {
+    const j = await gCal("POST", "", { summary: s.titulo, description: s.det.slice(0, 3000), start: { dateTime: s.d + "T" + horaIni() + ":00", timeZone: tz() }, end: { dateTime: s.d + "T" + finHora(s.mins) + ":00", timeZone: tz() } });
+    return j && typeof j.id === "string" ? j.id : null;
+  }
   const r = await mcpNs.callTool(GCAL, "create_event", {
     summary: s.titulo,
     startTime: s.d + "T" + horaIni() + ":00",
@@ -1300,11 +1351,14 @@ async function calCrear(s) {
   return p && typeof p === "object" && typeof p.id === "string" ? p.id : null;
 }
 async function calBorrar(id) {
+  if (calModo() === "google") { try { await gCal("DELETE", "/" + encodeURIComponent(id)); return true; } catch (e) { if (e && (e.code === "needs_reauth" || e.code === "consent_required" || e.code === "cancelled")) throw e; return false; } }
   try { await mcpNs.callTool(GCAL, "delete_event", { eventId: id, notificationLevel: "NONE" }); return true; }
   catch (e) { return false; }
 }
+function calListo() { const m = calModo(); return m === "mcp" ? !!mcpNs : m === "google"; }
 async function enviarAlCalendario() {
-  if (calUI.corriendo || !mcpNs) return;
+  if (calUI.corriendo || !calListo()) return;
+  if (calModo() === "google") { try { await gToken(); } catch (e) { calMsg(calErrTxt(e), e && e.code === "cancelled" ? "" : "err"); return; } }
   const c = ctx(), meta = state.meta || 18, ps = planSemanas();
   if (!ps || ps.pasado) { calMsg("Primero pon una fecha objetivo futura.", "err"); return; }
   const ses = sesionesFuturas(c, meta, ps, analisis(c, meta)), cal = calEstado();
@@ -1337,14 +1391,17 @@ async function enviarAlCalendario() {
   RENDER[current]();
 }
 async function quitarDelCalendario() {
-  if (calUI.corriendo || !mcpNs) return;
+  if (calUI.corriendo || !calListo()) return;
+  if (calModo() === "google") { try { await gToken(); } catch (e) { calMsg(calErrTxt(e), e && e.code === "cancelled" ? "" : "err"); return; } }
   const cal = calEstado(), ids = Object.entries(cal.ev).filter(([, e]) => e && e.id);
   if (!ids.length) { cal.ev = {}; touch(); calMsg("No hay eventos creados por la app.", ""); return; }
   calUI = { corriendo: true, hechas: 0, total: ids.length, msg: "", cls: "" };
   calMsg(`Quitando ${ids.length} eventos…`, "");
   let fallos = 0;
   for (const [d, e] of ids) {
-    if (await calBorrar(e.id)) delete cal.ev[d]; else { fallos++; delete cal.ev[d]; }
+    let okB = false;
+    try { okB = await calBorrar(e.id); } catch (er) { calUI.corriendo = false; touch(); scheduleSave(); calMsg(calErrTxt(er), "err"); RENDER[current](); return; }
+    if (okB) delete cal.ev[d]; else { fallos++; delete cal.ev[d]; }
     calUI.hechas++;
     if (calUI.hechas % 5 === 0) calMsg(`Quitando ${calUI.hechas} de ${ids.length}…`, "");
   }
@@ -1356,8 +1413,11 @@ async function quitarDelCalendario() {
 /* Bloque de calendario, compartido por Inicio y Plan */
 function calSyncHtml(ps) {
   const cal = calEstado(), n = Object.keys(cal.ev).length;
-  if (mcpEstado === "no") return `<p class="small muted cal-state">Para enviar todo tu plan de una vez, abre esta app desde claude.ai con tu Google Calendar conectado. Mientras tanto usa “Sesión de hoy” o el archivo CSV.</p>`;
-  const cargando = mcpEstado === "cargando", parcial = n > 0 && calUI.cls === "err";
+  const modo = calModo();
+  if (modo === "no") return `<div class="stack" style="gap:6px"><div class="row"><button class="btn btn-primary" data-cal="ics">${svgI(UIICO.cal)} Descargar mi plan para el calendario</button></div>
+    <span class="cal-state small muted">${calUI.msg ? esc(calUI.msg) : "Un archivo .ics con todas tus sesiones hasta el examen. Ábrelo con la app de calendario de tu celular, o impórtalo en Google Calendar desde una computadora (Configuración → Importar y exportar)."}</span></div>`;
+  if (modo === "google" && navigator.onLine !== false) cargarGIS().then(gInit).catch(() => {});
+  const cargando = modo === "cargando", parcial = n > 0 && calUI.cls === "err";
   return `<div class="row">
       <button class="btn btn-primary" data-cal="sync"${cargando ? " disabled" : ""}>${svgI(UIICO.cal)} ${parcial ? "Continuar" : n ? "Actualizar mi Google Calendar" : "Enviar todo el plan a mi Google Calendar"}</button>
       <button class="btn btn-sm" data-cal="stop" hidden>Detener</button>
@@ -1370,6 +1430,7 @@ function onCalClick(e) {
   if (b.dataset.cal === "sync") { enviarAlCalendario(); return true; }
   if (b.dataset.cal === "stop") { calUI.parar = true; calMsg("Deteniendo…", ""); return true; }
   if (b.dataset.cal === "undo") { quitarDelCalendario(); return true; }
+  if (b.dataset.cal === "ics") { const m = b.closest(".stack").querySelector(".cal-state"); descargarPlan({ set textContent(t) { calUI.msg = t; if (m) m.textContent = t; } }); return true; }
   return false;
 }
 
@@ -1384,25 +1445,22 @@ function gcalUrl(date, s) {
   const det = s.items.map((x) => "• " + plain(x.t)).join("\n") + "\n\nPlan de la app Test Físico Militar";
   return `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent("Entrenamiento: " + plain(s.t))}&dates=${f(date, h, m)}/${f(date, eh, em)}&ctz=${encodeURIComponent(tz())}&details=${encodeURIComponent(det.slice(0, 1400))}`;
 }
-function csvPlan(c, meta, ps, an) {
-  const t = todayISO(), rows = [["Subject", "Start Date", "Start Time", "End Date", "End Time", "All Day Event", "Description", "Location", "Private"]];
-  const q = (v) => `"${String(v).replace(/"/g, '""')}"`;
-  const md = (d) => { const [y, m, x] = d.split("-"); return `${m}/${x}/${y}`; };
-  const ampm = ([H, M]) => `${((H + 11) % 12) + 1}:${String(M).padStart(2, "0")} ${H < 12 ? "AM" : "PM"}`;
-  ps.weeks.forEach((w) => {
-    if (w.end < t) return;
-    const sem = semanaPlan(c, meta, w, ps, an);
-    sem.dias.forEach((s, i) => {
-      const d = addDays(w.start, i);
-      if (d < t || s.libre || !s.items.length || d > ps.obj) return;
-      const [h, m] = horaIni().split(":").map(Number);
-      rows.push(["Entrenamiento: " + plain(s.t), md(d), ampm([h, m]), md(d), ampm(addMin(horaIni(), Math.max(20, s.total || 30))), "False", s.items.map((x) => "• " + plain(x.t)).join(" "), "", "True"]);
-    });
+/* Archivo .ics con todo el plan: sirve para cualquier calendario y no necesita cuentas */
+function icsPlan(c, meta, ps, an) {
+  const ses = sesionesFuturas(c, meta, ps, an);
+  const e = (t) => String(t).replace(/\\/g, "\\\\").replace(/;/g, "\\;").replace(/,/g, "\\,").replace(/\r?\n/g, "\\n");
+  const fold = (l) => { const out = []; let cur = "", len = 0; for (const ch of l) { const b = new TextEncoder().encode(ch).length; if (len + b > 73) { out.push(cur); cur = " "; len = 1; } cur += ch; len += b; } out.push(cur); return out.join("\r\n"); };
+  const f = (d, hhmm) => d.replace(/-/g, "") + "T" + hhmm.replace(":", "") + "00";
+  const now = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+/, "");
+  const L = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Test Fisico Militar//ES", "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "X-WR-CALNAME:Plan de entrenamiento"];
+  ses.forEach((s) => {
+    L.push("BEGIN:VEVENT", `UID:tfm-${s.d}@test-fisico-militar`, `DTSTAMP:${now}`, `DTSTART:${f(s.d, horaIni())}`, `DTEND:${f(s.d, finHora(s.mins))}`, `SUMMARY:${e(s.titulo)}`, `DESCRIPTION:${e(s.det.slice(0, 3000))}`, "END:VEVENT");
   });
-  return { csv: rows.map((r) => r.map(q).join(",")).join("\r\n"), n: rows.length - 1 };
+  L.push("END:VCALENDAR");
+  return { ics: L.map(fold).join("\r\n") + "\r\n", n: ses.length };
 }
 
-/* ---------- Claude: entrenador y salud ---------- */
+/* ---------- IA: entrenador y salud ---------- */
 let iaErr = {}, sampleFn = null, downloadsNs = null, iaBusy = null, iaCtl = null;
 (async () => {
   try {
@@ -1458,17 +1516,104 @@ Responde SOLO con un objeto JSON, en español, con esta forma:
 {"resumen":"2-3 frases","recomendaciones":[{"titulo":"corto","detalle":"qué hacer exactamente"}],"alertas":["solo si hay algo importante"]}
 Incluye 5 a 8 recomendaciones.`;
 }
-const IA_ERR = { not_granted: "No se dio permiso para usar Claude en esta app.", sampling_disabled: "Claude no está disponible para esta cuenta.", rate_limited: "Llegaste al límite de uso por ahora. Intenta más tarde.", session_expired: "Tu sesión de Claude expiró. Vuelve a iniciar sesión.", invalid_json: "La respuesta llegó incompleta. Intenta de nuevo.", refused: "Claude no pudo responder esta consulta." };
+const IA_ERR = { not_granted: "No se dio permiso para usar Claude en esta app.", sampling_disabled: "Claude no está disponible para esta cuenta.", rate_limited: "Llegaste al límite de uso de tu IA por ahora. Intenta más tarde.", session_expired: "Tu sesión de Claude expiró. Vuelve a iniciar sesión.", invalid_json: "La respuesta llegó incompleta. Intenta de nuevo.", refused: "La IA no pudo responder esta consulta.",
+  bad_key: "Tu clave de IA no es válida o venció. Revísala en Perfil → Mi IA.", bad_model: "Ese modelo no existe en tu cuenta. En Perfil → Mi IA deja el modelo en blanco.", offline: "Necesitas internet para usar la IA. Lo demás de la app funciona sin conexión.", network: "No se pudo conectar con tu IA. Revisa tu internet e intenta de nuevo." };
+
+/* ---------- IA propia de cada usuario: su clave se guarda solo en su dispositivo ---------- */
+const IA_LS = "tfm-ia";
+const IA_PROV = {
+  gemini: { nombre: "Gemini", modelo: "gemini-3.6-flash", ayuda: "https://aistudio.google.com/app/apikey", nota: "Gratis con tu cuenta de Google (tiene un límite diario de consultas)." },
+  claude: { nombre: "Claude", modelo: "claude-sonnet-5-5", ayuda: "https://console.anthropic.com/settings/keys", nota: "De pago: cada consulta se cobra a tu cuenta de Anthropic (céntimos)." },
+  openai: { nombre: "ChatGPT", modelo: "gpt-5.4-mini", ayuda: "https://platform.openai.com/api-keys", nota: "De pago: cada consulta se cobra a tu cuenta de OpenAI (céntimos)." },
+};
+function iaRaw() { try { const c = JSON.parse(localStorage.getItem(IA_LS)); if (c && IA_PROV[c.prov]) return { prov: c.prov, keys: c.keys || {}, modelos: c.modelos || {} }; } catch (e) {} return { prov: "gemini", keys: {}, modelos: {} }; }
+function iaCfg() { const r = iaRaw(); return { prov: r.prov, key: (r.keys[r.prov] || "").trim(), modelo: (r.modelos[r.prov] || "").trim() }; }
+function iaSet(f) { const r = iaRaw(); f(r); try { localStorage.setItem(IA_LS, JSON.stringify(r)); } catch (e) {} }
+function iaNombre() { return sampleFn ? "Claude" : IA_PROV[iaCfg().prov].nombre; }
+function iaMotor() { if (sampleFn) return sampleFn; const c = iaCfg(); return c.key ? { json: (p, o) => iaPropia(c, p, o && o.signal) } : null; }
+async function iaFetch(url, opt, signal) {
+  if (navigator.onLine === false) throw { code: "offline" };
+  let r;
+  try { r = await fetch(url, { ...opt, signal }); }
+  catch (e) { if (e && e.name === "AbortError") throw { code: "cancelled" }; throw { code: "network" }; }
+  const j = await r.json().catch(() => null);
+  if (!r.ok) {
+    const msg = String((j && j.error && (j.error.message || j.error.type)) || (j && j.message) || "HTTP " + r.status);
+    const code = r.status === 401 || r.status === 403 || /api.?key/i.test(msg) ? "bad_key" : r.status === 429 ? "rate_limited" : r.status === 404 ? "bad_model" : "http";
+    throw { code, detalle: msg };
+  }
+  return j;
+}
+function sacarJSON(txt) {
+  const t = String(txt || "").trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+  try { return JSON.parse(t); } catch (e) {}
+  const a = t.indexOf("{"), b = t.lastIndexOf("}");
+  if (a >= 0 && b > a) { try { return JSON.parse(t.slice(a, b + 1)); } catch (e) {} }
+  throw { code: "invalid_json" };
+}
+/* Si el modelo por defecto de Gemini cambia de nombre, busca el Flash más nuevo de la cuenta */
+async function geminiFlash(key, signal) {
+  const j = await iaFetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", { headers: { "x-goog-api-key": key } }, signal);
+  const v = (n) => (n.match(/gemini-([\d.]+)-flash$/) || [, "0"])[1].split(".").map(Number);
+  const ms = ((j && j.models) || []).filter((m) => /^models\/gemini-[\d.]+-flash$/.test(m.name) && (m.supportedGenerationMethods || []).includes("generateContent")).map((m) => m.name.slice(7));
+  ms.sort((a, b) => { const x = v(a), y = v(b); return (y[0] - x[0]) || ((y[1] || 0) - (x[1] || 0)); });
+  return ms[0] || null;
+}
+async function iaPropia(c, prompt, signal) {
+  const P = IA_PROV[c.prov], modelo = c.modelo || P.modelo, key = c.key;
+  const post = (url, headers, body) => iaFetch(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) }, signal);
+  if (c.prov === "gemini") {
+    const run = (m) => post(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent`, { "x-goog-api-key": key }, { contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig: { responseMimeType: "application/json", temperature: 0.4 } });
+    let j;
+    try { j = await run(modelo); }
+    catch (e) { if (e.code !== "bad_model" || c.modelo) throw e; const m = await geminiFlash(key, signal); if (!m || m === modelo) throw e; j = await run(m); }
+    const cand = j && j.candidates && j.candidates[0];
+    const parts = cand && cand.content && cand.content.parts;
+    if (!parts) throw { code: "refused" };
+    return sacarJSON(parts.filter((x) => !x.thought).map((x) => x.text || "").join(""));
+  }
+  if (c.prov === "claude") {
+    const j = await post("https://api.anthropic.com/v1/messages", { "x-api-key": key, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" }, { model: modelo, max_tokens: 4000, messages: [{ role: "user", content: prompt }] });
+    return sacarJSON(((j && j.content) || []).filter((b) => b.type === "text").map((b) => b.text).join(""));
+  }
+  const j = await post("https://api.openai.com/v1/chat/completions", { authorization: "Bearer " + key }, { model: modelo, messages: [{ role: "user", content: prompt }], response_format: { type: "json_object" } });
+  return sacarJSON(j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content);
+}
+function iaCfgHtml() {
+  const c = iaCfg(), P = IA_PROV[c.prov];
+  return `<div class="card stack ia" id="ia-cfg">
+      <div class="row between"><h3>Mi IA (Entrenador y Recomendaciones)</h3><span class="chip">${c.key ? "Conectada: " + esc(P.nombre) : "Sin configurar"}</span></div>
+      ${sampleFn ? `<p class="small muted">Dentro de claude.ai la app usa tu cuenta de Claude. Esta clave se usa cuando abres la app instalada en tu celular.</p>` : ""}
+      <p class="small muted">Cada persona usa <b>su propia</b> IA. Tu clave se guarda solo en este dispositivo: no está en el código de la app, no se comparte y solo viaja al proveedor que elijas.</p>
+      <div class="grid2">
+        <div class="field"><label for="ia-prov">Proveedor</label><select id="ia-prov">${Object.entries(IA_PROV).map(([k, v]) => `<option value="${k}"${k === c.prov ? " selected" : ""}>${v.nombre}${k === "gemini" ? " (gratis)" : ""}</option>`).join("")}</select></div>
+        <div class="field"><label for="ia-modelo">Modelo (opcional)</label><input id="ia-modelo" autocomplete="off" spellcheck="false" placeholder="${esc(P.modelo)}" value="${esc(c.modelo)}"></div>
+        <div class="field" style="grid-column:1/-1"><label for="ia-key">Tu clave de API de ${esc(P.nombre)}</label><input id="ia-key" type="password" autocomplete="off" spellcheck="false" placeholder="Pega aquí tu clave" value="${esc(c.key)}"></div>
+      </div>
+      <p class="small muted">${P.nota} ${c.prov === "gemini" ? "Cómo sacarla: abre el enlace con tu cuenta de Google, toca <b>Crear clave de API</b>, cópiala y pégala aquí." : ""} <a href="${P.ayuda}" target="_blank" rel="noopener">Conseguir mi clave de ${esc(P.nombre)}</a></p>
+      <div class="row"><button class="btn btn-primary btn-sm" id="ia-probar">Guardar y probar</button>${c.key ? `<button class="btn btn-sm btn-ghost" id="ia-borrar">Borrar mi clave</button>` : ""}</div>
+      <span class="small muted" id="ia-msg"></span>
+    </div>`;
+}
+async function iaProbar(msg) {
+  const m = iaMotor();
+  if (!m || sampleFn && !iaCfg().key) { msg.textContent = "Primero pega tu clave."; return; }
+  const motor = iaCfg().key ? { json: (p, o) => iaPropia(iaCfg(), p, o && o.signal) } : m;
+  msg.textContent = "Probando…";
+  try { const r = await motor.json('Responde solo con este objeto JSON: {"ok":true}', {}); msg.textContent = r && typeof r === "object" ? `Funciona ✓ Ya puedes usar el Entrenador (Plan) y las Recomendaciones (Salud) con ${iaNombre()}.` : "Respondió algo raro. Intenta de nuevo."; }
+  catch (e) { msg.textContent = IA_ERR[e && e.code] || (e && e.detalle ? "Error: " + String(e.detalle).slice(0, 200) : "No funcionó. Revisa la clave."); }
+}
 async function pedirIA(tipo, prompt, render) {
-  if (!sampleFn || iaBusy) return;
+  const motor = iaMotor();
+  if (!motor || iaBusy) return;
   iaErr[tipo] = null; iaBusy = tipo; iaCtl = new AbortController(); render();
   try {
-    const data = await sampleFn.json(prompt, { signal: iaCtl.signal, cache: false });
+    const data = await motor.json(prompt, { signal: iaCtl.signal, cache: false });
     if (!data || typeof data !== "object") throw { code: "invalid_json" };
     state.ia = state.ia || {};
     state.ia[tipo] = { fecha: todayISO(), firma: firmaDatos(), data, semana: tipo === "plan" ? (planSemanas()?.weeks[selWeek]?.start || null) : null, usar: false };
     touch(); scheduleSave();
-  } catch (e) { if (e && e.code !== "cancelled") { iaErr[tipo] = IA_ERR[e.code] || "No se pudo completar. Intenta de nuevo."; } }
+  } catch (e) { if (!e || e.code !== "cancelled") { iaErr[tipo] = IA_ERR[e && e.code] || (e && e.detalle ? `${iaNombre()} respondió: ${String(e.detalle).slice(0, 160)}` : "No se pudo completar. Intenta de nuevo."); } }
   iaBusy = null; iaCtl = null; render();
 }
 async function copiarTexto(txt, btn, area) {
@@ -1480,20 +1625,20 @@ function iaPlanCard(c, meta, an, w, sem) {
   const ia = state.ia && state.ia.plan, err = iaErr.plan;
   const stale = ia && ia.firma !== firmaDatos();
   let body = "";
-  if (iaBusy === "plan") body = `<p class="small">Claude está analizando tus resultados… (puede tardar hasta un minuto)</p><button class="btn btn-sm" id="ia-stop">Detener</button>`;
+  if (iaBusy === "plan") body = `<p class="small">${iaNombre()} está analizando tus resultados… (puede tardar hasta un minuto)</p><button class="btn btn-sm" id="ia-stop">Detener</button>`;
   else if (ia && ia.data) {
     const d = ia.data;
     body = `<p class="small muted">Análisis del ${fmtDate(ia.fecha)}${stale ? ' · <b style="color:var(--s)">Tienes datos nuevos: vuelve a pedirlo</b>' : ""}</p>
       ${d.resumen ? `<p>${esc(d.resumen)}</p>` : ""}
       ${arr(d.ajustes).length ? `<ul class="recs small">${arr(d.ajustes).map((a) => `<li><b>${esc(a.prueba || "")}:</b> ${esc(a.cambio || "")}${a.motivo ? ` <span class="muted">— ${esc(a.motivo)}</span>` : ""}</li>`).join("")}</ul>` : ""}
       ${arr(d.alertas).length ? `<div class="banner" style="margin:0"><span>${arr(d.alertas).map(esc).join(" · ")}</span></div>` : ""}
-      ${arr(d.semana).length ? `<label class="chk small"><input type="checkbox" id="ia-usar"${ia.usar ? " checked" : ""}> Usar la semana sugerida por Claude en el calendario (semana del ${fmtDM(ia.semana || w.start)})</label>` : ""}`;
-  } else body = `<p class="small muted">Claude revisa tus marcas, tendencias, sesiones hechas y esfuerzo, y te propone ajustes y una semana a tu medida. Usa tu propia cuenta de Claude: la primera vez te pedirá permiso.</p>`;
+      ${arr(d.semana).length ? `<label class="chk small"><input type="checkbox" id="ia-usar"${ia.usar ? " checked" : ""}> Usar la semana sugerida por la IA en el calendario (semana del ${fmtDM(ia.semana || w.start)})</label>` : ""}`;
+  } else body = `<p class="small muted">Tu IA revisa tus marcas, tendencias, sesiones hechas y esfuerzo, y te propone ajustes y una semana a tu medida. ${sampleFn ? "Usa tu propia cuenta de Claude: la primera vez te pedirá permiso." : iaMotor() ? `Usa tu propia cuenta de ${esc(iaNombre())}.` : "Conecta tu propia IA (Gemini es gratis) en Perfil → Mi IA."}</p>`;
   return `<div class="card stack ia">
-    <div class="row between"><h3>Entrenador</h3><span class="chip">Claude</span></div>
+    <div class="row between"><h3>Entrenador</h3><span class="chip">${iaMotor() ? esc(iaNombre()) : "IA"}</span></div>
     ${err ? `<p class="small" style="color:var(--d)">${esc(err)}</p>` : ""}
     ${body}
-    <div class="row">${sampleFn ? `<button class="btn btn-primary btn-sm" id="ia-plan"${iaBusy ? " disabled" : ""}>${ia ? "Volver a analizar" : "Ajustar mi plan con Claude"}</button>` : `<span class="small muted">Claude no está disponible en esta vista.</span>`}<button class="btn btn-sm" id="ia-plan-copy">Copiar para otra IA</button></div>
+    <div class="row">${iaMotor() ? `<button class="btn btn-primary btn-sm" id="ia-plan"${iaBusy ? " disabled" : ""}>${ia ? "Volver a analizar" : `Ajustar mi plan con ${esc(iaNombre())}`}</button>` : `<button class="btn btn-primary btn-sm" data-ia-cfg>Conectar mi IA</button>`}<button class="btn btn-sm" id="ia-plan-copy">Copiar para otra IA</button></div>
     <textarea id="ia-plan-ta" class="copyta" hidden readonly></textarea>
   </div>`;
 }
@@ -1501,26 +1646,26 @@ function semanaIA(w) {
   const ia = state.ia && state.ia.plan;
   if (!ia || !ia.usar || !ia.data || ia.semana !== w.start) return null;
   const out = Array(7).fill(null);
-  arr(ia.data.semana).forEach((s) => { const i = DIAS.findIndex((d) => String(s.dia || "").toLowerCase().startsWith(d.toLowerCase().slice(0, 2))); if (i >= 0) out[i] = { t: esc(s.titulo || "Sesión"), items: arr(s.ejercicios).map((x) => it(esc(x), 0, true, null)), total: +s.minutos || 0, notas: ["Sesión sugerida por Claude."], ia: true }; });
+  arr(ia.data.semana).forEach((s) => { const i = DIAS.findIndex((d) => String(s.dia || "").toLowerCase().startsWith(d.toLowerCase().slice(0, 2))); if (i >= 0) out[i] = { t: esc(s.titulo || "Sesión"), items: arr(s.ejercicios).map((x) => it(esc(x), 0, true, null)), total: +s.minutos || 0, notas: ["Sesión sugerida por tu IA."], ia: true }; });
   for (let i = 0; i < 7; i++) if (!out[i]) out[i] = { t: "Día libre", libre: true, items: [], total: 0, notas: [] };
   return out;
 }
 function iaSaludCard(c, an) {
   const ia = state.ia && state.ia.salud, err = iaErr.salud;
   let body;
-  if (iaBusy === "salud") body = `<p class="small">Claude está preparando tus recomendaciones…</p><button class="btn btn-sm" id="ias-stop">Detener</button>`;
+  if (iaBusy === "salud") body = `<p class="small">${iaNombre()} está preparando tus recomendaciones…</p><button class="btn btn-sm" id="ias-stop">Detener</button>`;
   else if (ia && ia.data) {
     const d = ia.data;
     body = `<p class="small muted">Recomendaciones del ${fmtDate(ia.fecha)}${ia.firma !== firmaDatos() ? ' · <b style="color:var(--s)">Tienes datos nuevos: vuelve a pedirlas</b>' : ""}</p>
       ${d.resumen ? `<p>${esc(d.resumen)}</p>` : ""}
       <ul class="recs">${arr(d.recomendaciones).map((r) => `<li><b>${esc(r.titulo || "")}</b> ${esc(r.detalle || "")}</li>`).join("")}</ul>
       ${arr(d.alertas).length ? `<div class="banner" style="margin:0"><span>${arr(d.alertas).map(esc).join(" · ")}</span></div>` : ""}`;
-  } else body = `<p class="small muted">Pide recomendaciones personalizadas según tus medidas y resultados. Usa tu propia cuenta de Claude, o copia tus datos para preguntarle a otra IA (ChatGPT, Gemini, etc.).</p>`;
+  } else body = `<p class="small muted">Pide recomendaciones personalizadas según tus medidas y resultados. ${iaMotor() ? `Usa tu propia cuenta de ${esc(iaNombre())}` : "Conecta tu propia IA en Perfil → Mi IA (Gemini es gratis)"}, o copia tus datos para preguntarle a cualquier chat de IA.</p>`;
   return `<div class="card stack ia">
-    <div class="row between"><h3>Recomendaciones con IA</h3><span class="chip">Claude</span></div>
+    <div class="row between"><h3>Recomendaciones con IA</h3><span class="chip">${iaMotor() ? esc(iaNombre()) : "IA"}</span></div>
     ${err ? `<p class="small" style="color:var(--d)">${esc(err)}</p>` : ""}
     ${body}
-    <div class="row">${sampleFn ? `<button class="btn btn-primary btn-sm" id="ia-salud"${iaBusy ? " disabled" : ""}>${ia ? "Actualizar recomendaciones" : "Pedir recomendaciones a Claude"}</button>` : `<span class="small muted">Claude no está disponible en esta vista.</span>`}<button class="btn btn-sm" id="ia-salud-copy">Copiar para otra IA</button></div>
+    <div class="row">${iaMotor() ? `<button class="btn btn-primary btn-sm" id="ia-salud"${iaBusy ? " disabled" : ""}>${ia ? "Actualizar recomendaciones" : `Pedir recomendaciones a ${esc(iaNombre())}`}</button>` : `<button class="btn btn-primary btn-sm" data-ia-cfg>Conectar mi IA</button>`}<button class="btn btn-sm" id="ia-salud-copy">Copiar para otra IA</button></div>
     <textarea id="ia-salud-ta" class="copyta" hidden readonly></textarea>
     <p class="footnote">Las respuestas de una IA son orientativas y no reemplazan a tu médico o nutricionista.</p>
   </div>`;
@@ -1720,8 +1865,8 @@ function renderPlan() {
       <div class="field" style="width:140px"><label for="hora">Hora de entrenar</label><input id="hora" type="time" value="${horaIni()}"></div>
       ${calSyncHtml(ps)}
       <details class="small"><summary class="muted">Otras formas de agregarlo</summary>
-        <div class="row" style="margin-top:8px"><button class="btn btn-sm" id="csv-dl">${svgI(UIICO.cal)} Descargar CSV del plan</button></div><span id="csv-msg" class="small muted"></span>
-        <p class="small muted">Cada sesión tiene su botón “Añadir a Google Calendar”. El CSV se importa desde una computadora en Google Calendar → Configuración → Importar y exportar → Importar.</p></details></div>`;
+        <div class="row" style="margin-top:8px"><button class="btn btn-sm" id="csv-dl">${svgI(UIICO.cal)} Descargar archivo .ics del plan</button></div><span id="csv-msg" class="small muted"></span>
+        <p class="small muted">Cada sesión tiene su botón “Añadir a Google Calendar”, que la guarda en la cuenta de Google de quien lo toca. El archivo .ics trae todas las sesiones para cualquier calendario.</p></details></div>`;
 
   const out = [];
   if (!ps) {
@@ -2000,9 +2145,10 @@ function renderPerfil() {
       <p class="small muted">Desde 1 700 m se descuenta tiempo en la carrera y la pista (tabla de tiempo compensado del RE 34-37). La caminata de 4 800 m no tiene tiempo compensado en el reglamento.</p>
       ${puedeCaminata(groupIdx(p.nac ? ageAt(p.nac, p.examen && p.examen >= todayISO() ? p.examen : todayISO()) : 30), p.sexo === "F" ? "F" : "M") ? `<div class="field"><label for="f-resist">Prueba de resistencia</label><select id="f-resist" data-r="1"><option value="carrera"${state.resist !== "caminata" ? " selected" : ""}>Carrera 2 400 m</option><option value="caminata"${state.resist === "caminata" ? " selected" : ""}>Caminata 4 800 m (opcional)</option></select></div>` : ""}
     </div>
+    ${iaCfgHtml()}
     <div class="card stack">
       <div class="row between"><h3>Tus datos</h3><span class="save-state" id="save-state">${saveMsg}</span></div>
-      <p class="small muted">Tus datos son privados: se guardan en tu cuenta de Claude y en este dispositivo. Si compartes la app, cada persona ve solo lo suyo.</p>
+      <p class="small muted">Tus datos son privados: ${window.claude ? "se guardan en tu cuenta de Claude y en este dispositivo" : "se guardan solo en este dispositivo"}. Si compartes la app, cada persona ve solo lo suyo.</p>
       <div class="row">${confirmReset ? `<span class="confirm">¿Borrar todo y empezar en blanco? <button class="btn btn-sm" id="reset-yes">Sí, borrar</button><button class="btn btn-sm btn-ghost" id="reset-no">No</button></span>` : `<button class="btn btn-sm" id="reset">Empezar en blanco</button>`}</div>
     </div>
     <div class="card stack">
@@ -2044,8 +2190,18 @@ function bindPerfil() {
   };
   el.addEventListener("input", onField);
   el.addEventListener("change", onField);
+  el.addEventListener("input", (e) => {
+    const t = e.target;
+    if (t.id === "ia-key") iaSet((r) => { r.keys[r.prov] = t.value.trim(); });
+    else if (t.id === "ia-modelo") iaSet((r) => { r.modelos[r.prov] = t.value.trim(); });
+  });
+  el.addEventListener("change", (e) => {
+    if (e.target.id === "ia-prov") { iaSet((r) => { r.prov = e.target.value; }); renderPerfil(); const k = $("#ia-key"); if (k && !k.value) k.focus(); }
+  });
   el.addEventListener("click", (e) => {
     if (e.target.closest("[data-back]")) { showTab("inicio"); return; }
+    if (e.target.id === "ia-probar") { const m = $("#ia-msg"); iaProbar(m).then(() => { const x = m.textContent; renderPerfil(); $("#ia-msg").textContent = x; }); return; }
+    if (e.target.id === "ia-borrar") { iaSet((r) => { delete r.keys[r.prov]; }); renderPerfil(); $("#ia-msg").textContent = "Clave borrada de este dispositivo."; return; }
     if (e.target.id === "reset") { confirmReset = true; renderPerfil(); }
     else if (e.target.id === "reset-no") { confirmReset = false; renderPerfil(); }
     else if (e.target.id === "reset-yes") { confirmReset = false; state = blank(); saveNow(); renderAll(); showTab("perfil"); }
@@ -2196,23 +2352,24 @@ function dayCard(s, d, i, ps, today, hs, def) {
 function descargarPlan(msg) {
   const c = ctx(), meta = state.meta || 18, ps = planSemanas();
   if (!ps || ps.pasado) { msg.textContent = "Primero pon una fecha objetivo futura."; return; }
-  const { csv, n } = csvPlan(c, meta, ps, analisis(c, meta));
+  const { ics, n } = icsPlan(c, meta, ps, analisis(c, meta));
+  const okTxt = `Listo: ${n} sesiones en el archivo “plan-entrenamiento.ics”. Ábrelo desde tus descargas con tu app de calendario. Si tu celular no lo abre, impórtalo desde una computadora en calendar.google.com → Configuración → Importar y exportar.`;
   if (!n) { msg.textContent = "No hay sesiones futuras para exportar."; return; }
   if (!downloadsNs) {
     if (!window.claude) { // versión instalada o alojada fuera de claude.ai
       try {
         const a = document.createElement("a");
-        a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
-        a.download = "plan-entrenamiento.csv"; a.click();
+        a.href = URL.createObjectURL(new Blob([ics], { type: "text/calendar" }));
+        a.download = "plan-entrenamiento.ics"; a.click();
         setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-        msg.textContent = `Listo: ${n} sesiones. En Google Calendar (computadora) ve a Configuración → Importar y exportar → Importar.`;
+        msg.textContent = okTxt;
       } catch (e) { msg.textContent = "No se pudo descargar el archivo."; }
       return;
     }
     msg.textContent = "Esta vista no permite descargas. Usa los botones “Añadir a Google Calendar”."; return;
   }
-  downloadsNs.save({ filename: "plan-entrenamiento.csv", data: csv })
-    .then(() => { msg.textContent = `Listo: ${n} sesiones. En Google Calendar (computadora) ve a Configuración → Importar y exportar → Importar.`; })
+  downloadsNs.save({ filename: "plan-entrenamiento.ics", data: ics })
+    .then(() => { msg.textContent = okTxt; })
     .catch((er) => { msg.textContent = er && er.code === "declined" ? "Descarga cancelada." : "No se pudo descargar. Usa los botones “Añadir a Google Calendar”."; });
 }
 
@@ -2253,9 +2410,9 @@ function renderInicio() {
             <div class="row" style="margin-top:8px">
               ${ok && !h ? `<a class="btn btn-sm" href="${gcalUrl(today, s)}" target="_blank" rel="noopener">${svgI(UIICO.cal)} Sesión de hoy</a>` : ""}
               ${next ? `<a class="btn btn-sm" href="${gcalUrl(next.d, next.s)}" target="_blank" rel="noopener">${svgI(UIICO.cal)} Próxima: ${DIAS[(new Date(next.d + "T00:00:00").getDay() + 6) % 7]} ${fmtDM(next.d)}</a>` : ""}
-              <button class="btn btn-sm" id="in-csv">${svgI('<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>')} Descargar CSV</button>
+              <button class="btn btn-sm" id="in-csv">${svgI('<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>')} Descargar .ics</button>
             </div>
-            <span class="small muted" id="in-csv-msg">Cada enlace abre Google Calendar con esa sesión lista para guardar. El CSV sirve para importarlo desde una computadora. La hora se cambia abajo, en Plan → Ajustar mi plan.</span>
+            <span class="small muted" id="in-csv-msg">Cada enlace abre tu Google Calendar con esa sesión lista para guardar. El archivo .ics trae todo el plan para cualquier calendario. La hora se cambia abajo, en Plan → Ajustar mi plan.</span>
           </details>
         </div>
         <button class="btn btn-sm" data-go="plan" style="align-self:flex-start">Ver toda la semana →</button>
@@ -2336,6 +2493,7 @@ function renderAll() { renderHeader(); RENDER[current](); }
 document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
 $("#go-perfil").addEventListener("click", () => showTab("perfil"));
 $("#go-blank").addEventListener("click", () => { state = blank(); saveNow(); renderAll(); showTab("perfil"); });
+document.addEventListener("click", (e) => { if (e.target.closest("[data-ia-cfg]")) irA("perfil", "ia-cfg"); });
 $("#hero").addEventListener("click", (e) => { const b = e.target.closest("[data-hgo]"); if (b) showTab(b.dataset.hgo); });
 $("#p-inicio").addEventListener("click", (e) => { const a = e.target.closest("a[data-obst]"); if (a) { e.preventDefault(); irA("plan", null, "obstaculos"); } });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && tm) closeTimer(); });
